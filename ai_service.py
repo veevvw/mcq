@@ -7,8 +7,8 @@ import aiohttp
 from pypdf import PdfReader
 from io import BytesIO
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip().replace("models/", "")
 
 
 def extract_pdf_text(pdf_bytes: bytes) -> str:
@@ -42,8 +42,13 @@ async def call_gemini_json(prompt: str, pdf_bytes: bytes = None, retries: int = 
 
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        f"{GEMINI_MODEL}:generateContent"
     )
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+    }
 
     parts = []
     if pdf_bytes:
@@ -60,8 +65,7 @@ async def call_gemini_json(prompt: str, pdf_bytes: bytes = None, retries: int = 
         "contents": [{"parts": parts}],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "temperature": 0.4,
-            "maxOutputTokens": 4096
+            "maxOutputTokens": 8192
         }
     }
 
@@ -71,15 +75,21 @@ async def call_gemini_json(prompt: str, pdf_bytes: bytes = None, retries: int = 
     for attempt in range(retries + 1):
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=payload) as resp:
+                async with session.post(url, json=payload, headers=headers) as resp:
                     raw = await resp.text()
                     if resp.status != 200:
-                        raise RuntimeError(f"Gemini HTTP {resp.status}: {raw[:300]}")
+                        raise RuntimeError(f"Gemini HTTP {resp.status}: {raw[:500]}")
                     data = json.loads(raw)
 
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            text = text.strip()
-            text = re.sub(r"^```json\s*", "", text)
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(f"استجابة فارغة من Gemini: {str(data)[:300]}")
+
+            content_parts = candidates[0].get("content", {}).get("parts", [])
+            text_parts = [p.get("text", "") for p in content_parts if "text" in p]
+            text = "\n".join(text_parts).strip()
+
+            text = re.sub(r"^```(?:json)?\s*", "", text)
             text = re.sub(r"\s*```$", "", text)
 
             parsed = json.loads(text)
@@ -88,9 +98,11 @@ async def call_gemini_json(prompt: str, pdf_bytes: bytes = None, retries: int = 
             if isinstance(parsed, list):
                 return parsed
             raise RuntimeError("صيغة JSON غير متوقعة من Gemini")
+
         except Exception as e:
             last_err = e
-            await asyncio.sleep(2 * (attempt + 1))
+            if attempt < retries:
+                await asyncio.sleep(2 * (attempt + 1))
 
     raise RuntimeError(f"فشل توليد الأسئلة: {last_err}")
 
