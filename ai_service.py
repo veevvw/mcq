@@ -2,6 +2,7 @@ import os
 import json
 import asyncio
 import re
+import base64
 import aiohttp
 from pypdf import PdfReader
 from io import BytesIO
@@ -11,13 +12,23 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 
 def extract_pdf_text(pdf_bytes: bytes) -> str:
-    reader = PdfReader(BytesIO(pdf_bytes))
     texts = []
-    for page in reader.pages:
-        t = page.extract_text() or ""
-        if t.strip():
-            texts.append(t)
+    try:
+        reader = PdfReader(BytesIO(pdf_bytes))
+        for page in reader.pages:
+            t = page.extract_text() or ""
+            if t.strip():
+                texts.append(t)
+    except Exception:
+        return ""
     return "\n".join(texts).strip()
+
+
+def is_text_usable(text: str) -> bool:
+    if not text or len(text.strip()) < 200:
+        return False
+    letters = sum(1 for c in text if c.isalpha())
+    return letters >= 100
 
 
 def clean_text(text: str, max_chars: int = 25000) -> str:
@@ -25,7 +36,7 @@ def clean_text(text: str, max_chars: int = 25000) -> str:
     return text[:max_chars]
 
 
-async def call_gemini_json(prompt: str, retries: int = 2):
+async def call_gemini_json(prompt: str, pdf_bytes: bytes = None, retries: int = 2):
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY غير مضبوط")
 
@@ -34,8 +45,19 @@ async def call_gemini_json(prompt: str, retries: int = 2):
         f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
     )
 
+    parts = []
+    if pdf_bytes:
+        b64 = base64.b64encode(pdf_bytes).decode("utf-8")
+        parts.append({
+            "inlineData": {
+                "mimeType": "application/pdf",
+                "data": b64
+            }
+        })
+    parts.append({"text": prompt})
+
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"parts": parts}],
         "generationConfig": {
             "responseMimeType": "application/json",
             "temperature": 0.4,
@@ -44,7 +66,7 @@ async def call_gemini_json(prompt: str, retries: int = 2):
     }
 
     last_err = None
-    timeout = aiohttp.ClientTimeout(total=90)
+    timeout = aiohttp.ClientTimeout(total=120)
 
     for attempt in range(retries + 1):
         try:
@@ -73,21 +95,39 @@ async def call_gemini_json(prompt: str, retries: int = 2):
     raise RuntimeError(f"فشل توليد الأسئلة: {last_err}")
 
 
-async def generate_questions_batch(text: str, difficulty: str, count: int):
+async def generate_questions_batch(
+    text: str,
+    difficulty: str,
+    count: int,
+    pdf_bytes: bytes = None
+):
     diff_ar = {
         "easy": "سهلة",
         "medium": "متوسطة",
         "hard": "صعبة"
     }.get(difficulty, "متوسطة")
 
+    use_pdf = pdf_bytes is not None and not is_text_usable(text)
+
+    if use_pdf:
+        source_block = (
+            "اعتمد على ملف PDF المرفق بالكامل (اقرأ الصور والنصوص الموجودة فيه)."
+        )
+        call_pdf = pdf_bytes
+    else:
+        source_block = f'المحتوى:\n"""\n{clean_text(text)}\n"""'
+        call_pdf = None
+
     prompt = f"""
 أنت خبير في إعداد اختبارات جامعية متعددة الخيارات (MCQ).
 
-اعتماداً على المحتوى التالي، أنشئ {count} سؤال اختيار من متعدد بمستوى صعوبة ({diff_ar}).
+{source_block}
+
+أنشئ {count} سؤال اختيار من متعدد بمستوى صعوبة ({diff_ar}).
 شروط صارمة:
 - كل سؤال له 4 خيارات فقط.
 - خيار واحد صحيح.
-- الأسئلة بنفس لغة المحتوى.
+- الأسئلة بنفس لغة المحتوى الأصلي (عربية أو إنجليزية).
 - أضف تلميحاً قصيراً (hint) لا يكشف الإجابة مباشرة.
 - أضف شرحاً مختصراً للإجابة الصحيحة (explanation).
 - أعِد النتيجة بصيغة JSON فقط بهذا الشكل:
@@ -102,13 +142,8 @@ async def generate_questions_batch(text: str, difficulty: str, count: int):
     }}
   ]
 }}
-
-المحتوى:
-\"\"\"
-{clean_text(text)}
-\"\"\"
 """
-    questions = await call_gemini_json(prompt)
+    questions = await call_gemini_json(prompt, pdf_bytes=call_pdf)
 
     cleaned = []
     for q in questions[:count]:
