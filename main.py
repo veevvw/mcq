@@ -2,7 +2,7 @@ import os
 import json
 import logging
 import asyncio
-import aiohttp
+import random
 from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -24,13 +24,13 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
 
-# حالات مؤقتة للإدارة
-admin_pending = {}  # user_id -> dict(text, file_name, stage, subject_name, counts)
+admin_pending = {}
+_health_runner = None  # مرجع دائم لسيرفر Render
 
-# ----------------- أوامر مساعدة -----------------
 
 def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_ID
+
 
 def main_menu_keyboard(is_admin_user=False):
     kb = [
@@ -41,6 +41,7 @@ def main_menu_keyboard(is_admin_user=False):
     if is_admin_user:
         kb.append([InlineKeyboardButton("🛠 لوحة المطور", callback_data="admin_panel")])
     return InlineKeyboardMarkup(kb)
+
 
 def difficulty_keyboard(subject_id):
     return InlineKeyboardMarkup([
@@ -53,7 +54,6 @@ def difficulty_keyboard(subject_id):
         [InlineKeyboardButton("☰ القائمة", callback_data="home")]
     ])
 
-# ----------------- بناء شاشة السؤال -----------------
 
 def build_question_view(session_row, questions):
     idx = session_row["current_idx"]
@@ -76,38 +76,39 @@ def build_question_view(session_row, questions):
             InlineKeyboardButton(f"{prefix}{opt}", callback_data=f"ans:{i}")
         ])
 
-    # أزرار التلميح والحفظ والمشاركة والإنهاء
-    kb.append([
-        InlineKeyboardButton("💡 طلب تلميح", callback_data="hint")
-    ])
+    kb.append([InlineKeyboardButton("💡 طلب تلميح", callback_data="hint")])
+
     save_label = "💾 محفوظ ✓" if is_saved else "💾 حفظ"
     kb.append([
         InlineKeyboardButton(save_label, callback_data="save_q"),
         InlineKeyboardButton("🔗 مشاركة", callback_data="share_q"),
         InlineKeyboardButton("🚫 إنهاء", callback_data="finish_quiz"),
     ])
-    kb.append([
-        InlineKeyboardButton("➡️ التالي", callback_data="next_q")
-    ])
-    kb.append([
-        InlineKeyboardButton("☰ القائمة", callback_data="home")
-    ])
+    kb.append([InlineKeyboardButton("➡️ التالي", callback_data="next_q")])
+    kb.append([InlineKeyboardButton("☰ القائمة", callback_data="home")])
 
     return header, InlineKeyboardMarkup(kb)
 
-# ----------------- عرض السؤال الحالي -----------------
 
 async def send_or_edit_question(context, chat_id, user_id, edit_message_id=None):
     session_row = db.get_session(user_id)
     if not session_row:
-        await context.bot.send_message(chat_id, "لا توجد جلسة اختبار حالية.", reply_markup=main_menu_keyboard(is_admin(user_id)))
+        await context.bot.send_message(
+            chat_id,
+            "لا توجد جلسة اختبار حالية.",
+            reply_markup=main_menu_keyboard(is_admin(user_id))
+        )
         return
 
     q_ids = json.loads(session_row["question_ids"])
     questions = db.get_questions_by_ids(q_ids)
     if not questions:
         db.delete_session(user_id)
-        await context.bot.send_message(chat_id, "انتهت الأسئلة أو حُذفت.", reply_markup=main_menu_keyboard(is_admin(user_id)))
+        await context.bot.send_message(
+            chat_id,
+            "انتهت الأسئلة أو حُذفت.",
+            reply_markup=main_menu_keyboard(is_admin(user_id))
+        )
         return
 
     idx = session_row["current_idx"]
@@ -130,12 +131,15 @@ async def send_or_edit_question(context, chat_id, user_id, edit_message_id=None)
 
     await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb)
 
-# ----------------- إنهاء الاختبار وإرسال النتائج -----------------
 
 async def finish_quiz(context, chat_id, user_id):
     session_row = db.get_session(user_id)
     if not session_row:
-        await context.bot.send_message(chat_id, "لا توجد جلسة نشطة.", reply_markup=main_menu_keyboard(is_admin(user_id)))
+        await context.bot.send_message(
+            chat_id,
+            "لا توجد جلسة نشطة.",
+            reply_markup=main_menu_keyboard(is_admin(user_id))
+        )
         return
 
     q_ids = json.loads(session_row["question_ids"])
@@ -163,7 +167,6 @@ async def finish_quiz(context, chat_id, user_id):
     total = len(questions)
     percent = round((score / total) * 100, 1) if total else 0
 
-    # جلب بيانات المستخدم
     try:
         chat = await context.bot.get_chat(user_id)
         full_name = chat.full_name or "بدون اسم"
@@ -178,16 +181,17 @@ async def finish_quiz(context, chat_id, user_id):
         score, total, details
     )
 
-    # رسالة المستخدم
     summary = (
         f"✅ انتهى الاختبار!\n\n"
         f"📚 المادة: {session_row['subject_name']}\n"
         f"🎯 الصعوبة: {session_row['difficulty']}\n"
         f"🏆 النتيجة: {score} / {total} ({percent}%)\n"
     )
-    await context.bot.send_message(chat_id, summary, reply_markup=main_menu_keyboard(is_admin(user_id)))
+    await context.bot.send_message(
+        chat_id, summary,
+        reply_markup=main_menu_keyboard(is_admin(user_id))
+    )
 
-    # إرسال التقرير للمطور
     if ADMIN_ID:
         lines = [
             "📊 نتيجة اختبار جديد",
@@ -200,7 +204,8 @@ async def finish_quiz(context, chat_id, user_id):
         ]
         for d in details:
             mark = "✅" if d["is_correct"] else "❌"
-            lines.append(f"{mark} س{d['index']}: {d['question'][:90]}...")
+            q_short = d["question"][:90]
+            lines.append(f"{mark} س{d['index']}: {q_short}...")
         report = "\n".join(lines)
 
         try:
@@ -212,7 +217,6 @@ async def finish_quiz(context, chat_id, user_id):
 
     db.delete_session(user_id)
 
-# ----------------- Start & Handlers -----------------
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -225,13 +229,14 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=main_menu_keyboard(is_admin(user.id))
     )
 
+
 async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         "💬 للدعم والاستفسار:\n"
-        f"تواصل مع المطور: {ADMIN_ID}\n"
-        "أو أرسل رسالتك وسنوصلها."
+        f"تواصل مع المطور: {ADMIN_ID}"
     )
     await update.message.reply_text(msg)
+
 
 async def subjects_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -241,7 +246,9 @@ async def subjects_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not subjects:
         await query.edit_message_text(
             "📭 لا توجد مواد متاحة حالياً.\nانتظر حتى يرفع المطور ملفات جديدة.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("☰ القائمة", callback_data="home")]])
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("☰ القائمة", callback_data="home")]
+            ])
         )
         return
 
@@ -259,6 +266,7 @@ async def subjects_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(kb)
     )
 
+
 async def subject_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -269,15 +277,19 @@ async def subject_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=difficulty_keyboard(subject_id)
     )
 
-async def start_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE, subject_id: int, difficulty: str):
+
+async def start_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                     subject_id: int, difficulty: str):
     query = update.callback_query
     user_id = query.from_user.id
 
-    # جلب اسم المادة
     subjects = db.get_subjects()
     subject_row = next((s for s in subjects if s["id"] == subject_id), None)
     if not subject_row:
-        await query.edit_message_text("المادة غير موجودة.", reply_markup=main_menu_keyboard(is_admin(user_id)))
+        await query.edit_message_text(
+            "المادة غير موجودة.",
+            reply_markup=main_menu_keyboard(is_admin(user_id))
+        )
         return
 
     try:
@@ -290,8 +302,6 @@ async def start_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE, subject
         q_med = db.get_random_questions(subject_id, "medium", limit)
         q_hard = db.get_random_questions(subject_id, "hard", limit)
         all_q = list(q_easy) + list(q_med) + list(q_hard)
-        # خلط
-        import random
         random.shuffle(all_q)
         questions = all_q[:limit]
     else:
@@ -316,31 +326,40 @@ async def start_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE, subject
         saved_marks=[]
     )
 
-    await send_or_edit_question(context, query.message.chat_id, user_id, edit_message_id=query.message.message_id)
+    await send_or_edit_question(
+        context, query.message.chat_id, user_id,
+        edit_message_id=query.message.message_id
+    )
 
-# ----------------- Admin Upload Flow -----------------
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
-    if not is_admin(user_id):
-        await query.edit_message_text("⛔ هذا الأمر للمطور فقط.")
+    user = update.effective_user
+    if not is_admin(user.id):
+        if update.callback_query:
+            await update.callback_query.answer("⛔ للمطور فقط", show_alert=True)
+        elif update.message:
+            await update.message.reply_text("⛔ هذا الأمر للمطور فقط.")
         return
 
     text = (
         "🛠 لوحة المطور:\n\n"
         "• أرسل ملف PDF لتوليد أسئلة تلقائياً.\n"
-        "• أو أرسل نصاً عادياً.\n\n"
+        "• أو استخدم زر صفحة الرفع.\n\n"
         f"عدد الأسئلة للاختبار الواحد حالياً: {db.get_setting('questions_per_quiz', '10')}\n"
-        "يمكنك تغييره بالأمر: /set_questions 15"
+        "لتغييره أرسل: /set_questions 15"
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📤 فتح صفحة الرفع", callback_data="upload_page")],
         [InlineKeyboardButton("📚 إدارة المواد", callback_data="admin_subjects")],
         [InlineKeyboardButton("☰ القائمة", callback_data="home")]
     ])
-    await query.edit_message_text(text, reply_markup=kb)
+
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text(text, reply_markup=kb)
+    elif update.message:
+        await update.message.reply_text(text, reply_markup=kb)
+
 
 async def upload_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -348,10 +367,63 @@ async def upload_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(query.from_user.id):
         return
     await query.edit_message_text(
-        "📤 افتح صفحة الرفع واختر المحتوى المطلوب.\n\n"
-        "أرسل الآن ملف PDF أو نصاً يحتوي المحتوى العلمي للمادة.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("☰ القائمة", callback_data="home")]])
+        "📤 أرسل الآن ملف PDF يحتوي المحتوى العلمي للمادة.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("☰ القائمة", callback_data="home")]
+        ])
     )
+
+
+async def admin_subjects_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        return
+
+    subjects = db.get_subjects()
+    if not subjects:
+        await query.edit_message_text(
+            "📭 لا توجد مواد مضافة.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("☰ القائمة", callback_data="home")]
+            ])
+        )
+        return
+
+    kb = []
+    for s in subjects:
+        total_q = db.count_questions(s["id"])
+        kb.append([
+            InlineKeyboardButton(
+                f"📘 {s['name']} ({total_q} سؤال)",
+                callback_data=f"sub:{s['id']}"
+            ),
+            InlineKeyboardButton("🗑 حذف", callback_data=f"del_sub:{s['id']}")
+        ])
+    kb.append([InlineKeyboardButton("☰ القائمة", callback_data="home")])
+
+    await query.edit_message_text(
+        "📚 إدارة المواد:",
+        reply_markup=InlineKeyboardMarkup(kb)
+    )
+
+
+async def delete_subject_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        return
+
+    subject_id = int(query.data.split(":")[1])
+    db.delete_subject(subject_id)
+    await query.edit_message_text(
+        "✅ تم حذف المادة وأسئلتها.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📚 إدارة المواد", callback_data="admin_subjects")],
+            [InlineKeyboardButton("☰ القائمة", callback_data="home")]
+        ])
+    )
+
 
 async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -367,7 +439,9 @@ async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TY
         await update.message.reply_text("⚠️ حالياً ندعم ملفات PDF فقط.")
         return
 
-    status_msg = await update.message.reply_text("⏳ جارٍ تحميل الملف واستخراج المحتوى...")
+    status_msg = await update.message.reply_text(
+        "⏳ جارٍ تحميل الملف واستخراج المحتوى..."
+    )
 
     try:
         tg_file = await doc.get_file()
@@ -375,7 +449,9 @@ async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TY
         text = extract_pdf_text(bytes(pdf_bytes))
 
         if len(text) < 100:
-            await status_msg.edit_text("⚠️ لم يتم استخراج نص كافٍ من الملف (قد يكون PDF صوراً ممسوحة).")
+            await status_msg.edit_text(
+                "⚠️ لم يتم استخراج نص كافٍ من الملف (قد يكون PDF صوراً ممسوحة)."
+            )
             return
 
         admin_pending[user.id] = {
@@ -385,11 +461,12 @@ async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TY
         }
         await status_msg.edit_text(
             f"✅ تم استخراج {len(text)} حرف من الملف.\n\n"
-            "الآن أرسل **اسم المادة** (مثلاً: عنابة عملي - جراحة الأعصاب)."
+            "الآن أرسل اسم المادة (مثلاً: جراحة الأعصاب العملي)."
         )
     except Exception as e:
         logger.exception(e)
         await status_msg.edit_text(f"❌ حدث خطأ أثناء قراءة الملف: {e}")
+
 
 async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -407,15 +484,17 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
         pending["stage"] = "ask_counts"
         await update.message.reply_text(
             "📊 كم سؤالاً تريد توليده لكل مستوى صعوبة؟\n"
-            "أرسل بالأسلوب: `سهل متوسط صعب`\n"
-            "مثال: `5 5 5` أو `3 5 4`"
+            "أرسل 3 أرقام مفصولة بمسافات: `سهل متوسط صعب`\n"
+            "مثال: `5 5 5`"
         )
         return
 
     if pending["stage"] == "ask_counts":
         parts = text_msg.split()
         if len(parts) != 3 or not all(p.isdigit() for p in parts):
-            await update.message.reply_text("⚠️ أرسل 3 أرقام مفصولة بمسافات مثل: 5 5 5")
+            await update.message.reply_text(
+                "⚠️ أرسل 3 أرقام مفصولة بمسافات مثل: 5 5 5"
+            )
             return
 
         easy_n, med_n, hard_n = [int(p) for p in parts]
@@ -428,8 +507,7 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
         status = await update.message.reply_text(
             f"⏳ بدء توليد الأسئلة لمادة: {subject_name}\n"
-            f"(سهل: {easy_n} | متوسط: {med_n} | صعب: {hard_n})\n"
-            "سيتم التوليد على دفعات لتجنب انتهاء المهلة..."
+            f"(سهل: {easy_n} | متوسط: {med_n} | صعب: {hard_n})"
         )
 
         total_added = 0
@@ -439,11 +517,14 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
             for diff, count in plan:
                 remaining = count
                 while remaining > 0:
-                    batch_size = min(3, remaining)  # 3 أسئلة لكل طلب
+                    batch_size = min(3, remaining)
                     await context.bot.edit_message_text(
                         chat_id=update.effective_chat.id,
                         message_id=status.message_id,
-                        text=f"⏳ جارٍ توليد أسئلة ({diff})...\nتمت إضافة {total_added} سؤال حتى الآن."
+                        text=(
+                            f"⏳ جارٍ توليد أسئلة ({diff})...\n"
+                            f"تمت إضافة {total_added} سؤال حتى الآن."
+                        )
                     )
                     qs = await generate_questions_batch(source_text, diff, batch_size)
                     if not qs:
@@ -472,12 +553,14 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await context.bot.edit_message_text(
                 chat_id=update.effective_chat.id,
                 message_id=status.message_id,
-                text=f"⚠️ توقف التوليد جزئياً: {e}\nتم حفظ {total_added} سؤال."
+                text=(
+                    f"⚠️ توقف التوليد جزئياً: {e}\n"
+                    f"تم حفظ {total_added} سؤال."
+                )
             )
 
         admin_pending.pop(user.id, None)
 
-# ----------------- إعدادات المطور -----------------
 
 async def set_questions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -490,7 +573,6 @@ async def set_questions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db.set_setting("questions_per_quiz", val)
     await update.message.reply_text(f"✅ تم ضبط عدد أسئلة الاختبار على {val}.")
 
-# ----------------- Callback Router -----------------
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -509,7 +591,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         await query.edit_message_text(
             f"💬 الدعم الفني:\nراسل المطور: {ADMIN_ID}",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("☰ القائمة", callback_data="home")]])
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("☰ القائمة", callback_data="home")]
+            ])
         )
         return
 
@@ -535,6 +619,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await upload_page(update, context)
         return
 
+    if data == "admin_subjects":
+        await admin_subjects_callback(update, context)
+        return
+
+    if data.startswith("del_sub:"):
+        await delete_subject_callback(update, context)
+        return
+
     # ------ داخل الاختبار ------
     session_row = db.get_session(user_id)
     if not session_row:
@@ -555,7 +647,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             session_row["difficulty"], q_ids, idx, answers, saved_marks
         )
         await query.answer("تم اختيار الإجابة ✅")
-        await send_or_edit_question(context, query.message.chat_id, user_id, edit_message_id=query.message.message_id)
+        await send_or_edit_question(
+            context, query.message.chat_id, user_id,
+            edit_message_id=query.message.message_id
+        )
         return
 
     if data == "hint":
@@ -564,7 +659,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         hint = q["hint"] or "راجع المفاهيم الأساسية المتعلقة بالسؤال."
         await context.bot.send_message(
             chat_id=query.message.chat_id,
-            text=f"💡 تلميح للسؤال {idx+1}:\n{hint}"
+            text=f"💡 تلميح للسؤال {idx + 1}:\n{hint}"
         )
         return
 
@@ -576,14 +671,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             session_row["difficulty"], q_ids, idx, answers, saved_marks
         )
         await query.answer("تم حفظ السؤال والجلسة 💾")
-        await send_or_edit_question(context, query.message.chat_id, user_id, edit_message_id=query.message.message_id)
+        await send_or_edit_question(
+            context, query.message.chat_id, user_id,
+            edit_message_id=query.message.message_id
+        )
         return
 
     if data == "share_q":
         q = questions[idx]
         share_text = f"📝 سؤال من بوت الجامعة:\n{q['question']}\nجرّب الاختبار!"
-        await query.answer("تم نسخ/تجهيز المشاركة 🔗")
-        await context.bot.send_message(chat_id=query.message.chat_id, text=share_text)
+        await query.answer("تم تجهيز المشاركة 🔗")
+        await context.bot.send_message(
+            chat_id=query.message.chat_id, text=share_text
+        )
         return
 
     if data == "next_q":
@@ -596,7 +696,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if next_idx >= len(questions):
             await finish_quiz(context, query.message.chat_id, user_id)
         else:
-            await send_or_edit_question(context, query.message.chat_id, user_id, edit_message_id=query.message.message_id)
+            await send_or_edit_question(
+                context, query.message.chat_id, user_id,
+                edit_message_id=query.message.message_id
+            )
         return
 
     if data == "finish_quiz":
@@ -604,31 +707,32 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await finish_quiz(context, query.message.chat_id, user_id)
         return
 
-# ----------------- سيرفر صحي لـ Render -----------------
 
 async def start_health_server():
+    global _health_runner
     from aiohttp import web
 
     async def health(request):
         return web.Response(text="Bot is running ✅")
 
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
+    app_web = web.Application()
+    app_web.router.add_get("/", health)
+    app_web.router.add_get("/health", health)
 
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    _health_runner = web.AppRunner(app_web)
+    await _health_runner.setup()
+    site = web.TCPSite(_health_runner, "0.0.0.0", PORT)
     await site.start()
     logger.info(f"Health server listening on port {PORT}")
 
-# ----------------- Main -----------------
 
-async def main():
+def main():
     db.init_db()
-    await start_health_server()
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    async def post_init(application: Application):
+        await start_health_server()
+
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("support", support_cmd))
@@ -637,14 +741,14 @@ async def main():
 
     app.add_handler(CallbackQueryHandler(callback_router))
 
-    # رفع الملفات من المطور
-    app.add_handler(MessageHandler(filters.Document.ALL & filters.User(ADMIN_ID), handle_admin_document))
-
-    # نصوص المطور (اسم المادة + أعداد الأسئلة)
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID), handle_admin_message))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_admin_document))
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_message)
+    )
 
     logger.info("Bot starting...")
-    await app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
