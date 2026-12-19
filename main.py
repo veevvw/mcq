@@ -3,7 +3,6 @@ import json
 import logging
 import asyncio
 import random
-from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -12,7 +11,11 @@ from telegram.ext import (
 )
 
 import db
-from ai_service import extract_pdf_text, generate_questions_batch
+from ai_service import (
+    extract_pdf_text,
+    is_text_usable,
+    generate_questions_batch
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -440,28 +443,42 @@ async def handle_admin_document(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     status_msg = await update.message.reply_text(
-        "⏳ جارٍ تحميل الملف واستخراج المحتوى..."
+        "⏳ جارٍ تحميل الملف وفحص محتواه..."
     )
 
     try:
         tg_file = await doc.get_file()
-        pdf_bytes = await tg_file.download_as_bytearray()
-        text = extract_pdf_text(bytes(pdf_bytes))
+        pdf_bytes = bytes(await tg_file.download_as_bytearray())
 
-        if len(text) < 100:
+        if len(pdf_bytes) > 14 * 1024 * 1024:
             await status_msg.edit_text(
-                "⚠️ لم يتم استخراج نص كافٍ من الملف (قد يكون PDF صوراً ممسوحة)."
+                "⚠️ حجم الملف أكبر من 14 ميجابايت، وهذا يتجاوز حد القراءة المباشرة."
             )
             return
+
+        text = extract_pdf_text(pdf_bytes)
+        usable = is_text_usable(text)
 
         admin_pending[user.id] = {
             "stage": "ask_subject",
             "text": text,
+            "pdf_bytes": pdf_bytes,
             "file_name": file_name
         }
+
+        if usable:
+            info = f"✅ تم استخراج {len(text)} حرف من الملف."
+        else:
+            info = (
+                "🖼️ الملف يبدو صوراً ممسوحة أو بترميز خطوط خاص "
+                "(نص مستخرج: "
+                f"{len(text)} حرف فقط).\n"
+                "تم تفعيل القراءة الذكية عبر Gemini Vision ✅"
+            )
+
         await status_msg.edit_text(
-            f"✅ تم استخراج {len(text)} حرف من الملف.\n\n"
-            "الآن أرسل اسم المادة (مثلاً: جراحة الأعصاب العملي)."
+            f"{info}\n\n"
+            "الآن أرسل اسم المادة (مثلاً: عناية عملي 3)."
         )
     except Exception as e:
         logger.exception(e)
@@ -501,13 +518,21 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
         subject_name = pending["subject_name"]
         file_name = pending["file_name"]
         source_text = pending["text"]
+        pdf_bytes = pending.get("pdf_bytes")
 
         subject_row = db.add_subject(subject_name, file_name)
         subject_id = subject_row["id"]
 
+        mode_note = (
+            "📖 الوضع: قراءة نصية سريعة"
+            if is_text_usable(source_text)
+            else "🖼️ الوضع: قراءة ذكية PDF/صور عبر Gemini"
+        )
+
         status = await update.message.reply_text(
             f"⏳ بدء توليد الأسئلة لمادة: {subject_name}\n"
-            f"(سهل: {easy_n} | متوسط: {med_n} | صعب: {hard_n})"
+            f"(سهل: {easy_n} | متوسط: {med_n} | صعب: {hard_n})\n"
+            f"{mode_note}"
         )
 
         total_added = 0
@@ -523,10 +548,13 @@ async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYP
                         message_id=status.message_id,
                         text=(
                             f"⏳ جارٍ توليد أسئلة ({diff})...\n"
-                            f"تمت إضافة {total_added} سؤال حتى الآن."
+                            f"تمت إضافة {total_added} سؤال حتى الآن.\n"
+                            f"{mode_note}"
                         )
                     )
-                    qs = await generate_questions_batch(source_text, diff, batch_size)
+                    qs = await generate_questions_batch(
+                        source_text, diff, batch_size, pdf_bytes=pdf_bytes
+                    )
                     if not qs:
                         break
                     for q in qs:
@@ -727,7 +755,6 @@ async def start_health_server():
 
 
 def main():
-    # إصلاح مشكلة Python 3.14 على Render: إنشاء وتعيين Event Loop قبل التشغيل
     try:
         loop = asyncio.get_event_loop()
         if loop.is_closed():
