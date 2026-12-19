@@ -25,7 +25,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
 
 admin_pending = {}
-_health_runner = None  # مرجع دائم لسيرفر Render
+_health_runner = None
 
 
 def is_admin(user_id: int) -> bool:
@@ -727,6 +727,15 @@ async def start_health_server():
 
 
 def main():
+    # إصلاح مشكلة Python 3.14 على Render: إنشاء وتعيين Event Loop قبل التشغيل
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            raise RuntimeError("Event loop is closed")
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
     db.init_db()
 
     async def post_init(application: Application):
