@@ -5,10 +5,12 @@ from datetime import datetime
 
 DB_PATH = os.getenv("DB_PATH", "bot_data.db")
 
+
 def get_conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
 
 def init_db():
     conn = get_conn()
@@ -73,7 +75,6 @@ def init_db():
     )
     """)
 
-    # الإعدادات الافتراضية
     defaults = {
         "questions_per_quiz": "10",
         "easy_count": "5",
@@ -89,20 +90,24 @@ def init_db():
     conn.commit()
     conn.close()
 
+
 def get_setting(key, default=None):
     conn = get_conn()
     row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     conn.close()
     return row["value"] if row else default
 
+
 def set_setting(key, value):
     conn = get_conn()
     conn.execute(
-        "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        "INSERT INTO settings(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, str(value))
     )
     conn.commit()
     conn.close()
+
 
 def add_subject(name, file_name=""):
     conn = get_conn()
@@ -116,11 +121,13 @@ def add_subject(name, file_name=""):
     conn.close()
     return row
 
+
 def get_subjects():
     conn = get_conn()
     rows = conn.execute("SELECT * FROM subjects ORDER BY id DESC").fetchall()
     conn.close()
     return rows
+
 
 def delete_subject(subject_id):
     conn = get_conn()
@@ -129,16 +136,19 @@ def delete_subject(subject_id):
     conn.commit()
     conn.close()
 
+
 def add_question(subject_id, difficulty, q, options, correct_index, hint="", explanation=""):
     conn = get_conn()
     conn.execute(
-        """INSERT INTO questions(subject_id, difficulty, question, options, correct_index, hint, explanation)
+        """INSERT INTO questions(subject_id, difficulty, question, options,
+           correct_index, hint, explanation)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
         (subject_id, difficulty, q, json.dumps(options, ensure_ascii=False),
          correct_index, hint, explanation)
     )
     conn.commit()
     conn.close()
+
 
 def count_questions(subject_id, difficulty=None):
     conn = get_conn()
@@ -155,6 +165,7 @@ def count_questions(subject_id, difficulty=None):
     conn.close()
     return row["c"]
 
+
 def get_random_questions(subject_id, difficulty, limit):
     conn = get_conn()
     rows = conn.execute(
@@ -165,6 +176,7 @@ def get_random_questions(subject_id, difficulty, limit):
     ).fetchall()
     conn.close()
     return rows
+
 
 def get_questions_by_ids(ids):
     if not ids:
@@ -178,7 +190,9 @@ def get_questions_by_ids(ids):
     mapping = {r["id"]: r for r in rows}
     return [mapping[i] for i in ids if i in mapping]
 
-def save_session(user_id, subject_id, subject_name, difficulty, q_ids, current_idx, answers, saved_marks):
+
+def save_session(user_id, subject_id, subject_name, difficulty, q_ids,
+                 current_idx, answers, saved_marks):
     conn = get_conn()
     conn.execute("""
         INSERT INTO sessions(user_id, subject_id, subject_name, difficulty,
@@ -202,11 +216,13 @@ def save_session(user_id, subject_id, subject_name, difficulty, q_ids, current_i
     conn.commit()
     conn.close()
 
+
 def get_session(user_id):
     conn = get_conn()
     row = conn.execute("SELECT * FROM sessions WHERE user_id=?", (user_id,)).fetchone()
     conn.close()
     return row
+
 
 def delete_session(user_id):
     conn = get_conn()
@@ -214,7 +230,9 @@ def delete_session(user_id):
     conn.commit()
     conn.close()
 
-def save_result(user_id, username, full_name, subject_name, difficulty, score, total, details):
+
+def save_result(user_id, username, full_name, subject_name, difficulty,
+                score, total, details):
     conn = get_conn()
     conn.execute("""
         INSERT INTO results(user_id, username, full_name, subject_name,
